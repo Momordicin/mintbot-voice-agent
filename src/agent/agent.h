@@ -28,6 +28,8 @@ struct AgentOptions {
     int vad_block_ms = 50;
     bool speaker_observe = false;   // testing: transcribe every utterance, only report the decision
     std::string hotwords_path;      // hotword list (asr/hotwords.h format) loaded at start
+    std::string recognition_hotwords_path;  // recognition hotword list (asr/radar.h) loaded at start
+    std::string text_rules_path;    // text rules (asr/text_rules.h) loaded at start
     std::string wake_name;          // utterances calling it are published as `command`
 };
 
@@ -49,6 +51,11 @@ public:
 
     bool reload_hotwords(const std::string& path, const std::string& role, std::string* reply);
     std::string hotwords_json();
+    // Read the list at `path` (empty: the last one); a missing file is an empty list
+    bool reload_recognition_hotwords(const std::string& path, std::string* reply);
+    std::string recognition_hotwords_json();  // {"path", "entries"}
+    bool reload_text_rules(const std::string& path, std::string* reply);
+    std::string text_rules_json();  // {"path", "entries"}
 
     // Queues a clip of s16 mono samples at `rate` Hz for playback; returns its id (see Player)
     uint64_t play(int rate, std::vector<int16_t> pcm);

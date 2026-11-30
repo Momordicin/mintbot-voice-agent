@@ -7,11 +7,13 @@
 // per instance through the four query tokens instead of being fixed at export.
 #pragma once
 
+#include "asr/radar.h"
 #include "ggml.h"
 
 #include <cstddef>
 #include <memory>
 #include <string>
+#include <vector>
 
 namespace mintbot::asr {
 
@@ -20,6 +22,7 @@ struct SenseVoiceOptions {
     std::string language  = "auto";  // auto, zh, en, yue, ja, ko, nospeech
     bool        itn       = true;    // punctuation, casing and digits
     bool        ban_emo_unk = false; // never emit EMO_UNKNOWN: the likeliest other emotion instead (FunASR option)
+    std::string recognition_hotwords;  // recognition hotword list (radar.h format) installed by load(); empty: none
 };
 
 struct Transcript {
@@ -28,6 +31,7 @@ struct Transcript {
     std::string emotion;   // e.g. "NEUTRAL", "HAPPY"
     std::string event;     // e.g. "Speech", "BGM", "Laughter"
     std::string raw;       // decoded text with <|...|> tags kept
+    std::vector<std::string> radar_hits;  // recognition hotwords put into the text, as listed
 };
 
 class SenseVoice {
@@ -45,6 +49,12 @@ public:
 
     // Polled during transcribe(); returning true abandons it (the result is then empty).
     void set_abort_callback(ggml_abort_callback cb, void* data);
+
+    // The model's pieces, for HotwordRadar::set_vocab. Fixed after load().
+    const std::vector<std::string>& vocab() const;
+    // Recognition hotwords for the next transcribe() calls; may be called from any thread.
+    // An empty list (or nullptr) leaves the output exactly as without one.
+    void set_radar(std::shared_ptr<const HotwordRadar> radar);
 
 private:
     struct Impl;

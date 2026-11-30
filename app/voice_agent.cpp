@@ -13,6 +13,10 @@
 //   DELETE /v1/speaker                    forget the voiceprint (deletes the file)
 //   GET  /v1/hotwords                     loaded hotword list: path, characters, current character
 //   POST /v1/hotwords/reload[?path=FILE][&role=ID]   re-read the list and set the current character
+//   GET  /v1/recognition-hotwords         loaded recognition hotword list: {path, entries}
+//   POST /v1/recognition-hotwords/reload[?path=FILE]  re-read it (a missing file is an empty list)
+//   GET  /v1/text-rules                   loaded text rules: {path, entries}
+//   POST /v1/text-rules/reload[?path=FILE]            re-read them (a missing file is an empty list)
 //   POST /v1/play?rate=HZ                 queue a clip (body: PCM s16le mono, 8000-48000 Hz, up to 60 s) on the
 //                                         default output device; clips play back to back; answers {id}
 //   POST /v1/playback/stop                stop the current clip and drop the queued ones
@@ -120,6 +124,10 @@ void usage(const char* argv0) {
             "  --speaker-observe      testing: publish every utterance as final, only report the speaker decision\n"
             "  --hotwords FILE     hotword list to load at start ('target | alias | alias' per line, a section per\n"
             "                      character from '# <character> <date> <id>'); POST /v1/hotwords/reload replaces it\n"
+            "  --recognition-hotwords FILE  words forced into the recognition when the model ranks them among its\n"
+            "                      candidates (one per line); POST /v1/recognition-hotwords/reload replaces it\n"
+            "  --text-rules FILE   regular-expression replacements ('pattern = replacement' per line) applied after the\n"
+            "                      hotword list; POST /v1/text-rules/reload replaces it\n"
             "  --wake-name NAME    utterances calling NAME are published as 'command' events\n"
             "  --no-stdin-watch    do not exit when stdin closes\n"
             "  --no-auth           allow running without MINTBOT_VOICE_TOKEN (local debugging only)\n",
@@ -179,6 +187,8 @@ int main(int argc, char** argv) {
         else if (a == "--speaker-gate-short") opts.speaker.gate_uncertain = true;
         else if (a == "--speaker-observe") opts.speaker_observe = true;
         else if (a == "--hotwords") opts.hotwords_path = next();
+        else if (a == "--recognition-hotwords") opts.recognition_hotwords_path = next();
+        else if (a == "--text-rules") opts.text_rules_path = next();
         else if (a == "--wake-name") opts.wake_name = next();
         else if (a == "--no-stdin-watch") stdin_watch = false;
         else if (a == "--no-auth") no_auth = true;
@@ -284,6 +294,30 @@ int main(int argc, char** argv) {
         }
         std::string reply;
         reply_json(res, engine.reload_hotwords(path, role, &reply) ? 200 : 400, reply);
+    });
+    svr.Get("/v1/recognition-hotwords", [&](const httplib::Request&, httplib::Response& res) {
+        reply_json(res, 200, engine.recognition_hotwords_json());
+    });
+    svr.Post("/v1/recognition-hotwords/reload", [&](const httplib::Request& req, httplib::Response& res) {
+        const std::string path = req.has_param("path") ? req.get_param_value("path") : "";
+        if (!asr::valid_utf8(path)) {
+            reply_json(res, 400, "{\"error\":\"path must be UTF-8\",\"code\":\"not_utf8\"}");
+            return;
+        }
+        std::string reply;
+        reply_json(res, engine.reload_recognition_hotwords(path, &reply) ? 200 : 400, reply);
+    });
+    svr.Get("/v1/text-rules", [&](const httplib::Request&, httplib::Response& res) {
+        reply_json(res, 200, engine.text_rules_json());
+    });
+    svr.Post("/v1/text-rules/reload", [&](const httplib::Request& req, httplib::Response& res) {
+        const std::string path = req.has_param("path") ? req.get_param_value("path") : "";
+        if (!asr::valid_utf8(path)) {
+            reply_json(res, 400, "{\"error\":\"path must be UTF-8\",\"code\":\"not_utf8\"}");
+            return;
+        }
+        std::string reply;
+        reply_json(res, engine.reload_text_rules(path, &reply) ? 200 : 400, reply);
     });
     svr.Post("/v1/play", [&](const httplib::Request& req, httplib::Response& res) {
         const std::string r = req.has_param("rate") ? req.get_param_value("rate") : "";

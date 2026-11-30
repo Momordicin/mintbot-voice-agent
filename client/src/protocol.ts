@@ -48,10 +48,17 @@ export interface FinalEvent extends SpeakerFields, TimingFields {
   start_ms: number; // stream time
   end_ms: number;
   end_unix_ms: number;
-  // after hotword correction; empty when the recognized text was only punctuation, e.g. a cough (agent >= 0.3.0)
+  // after recognition hotwords, hotword-list replacements and text rules; empty when the recognized
+  // text was only punctuation, e.g. a cough (agent >= 0.3.0)
   text: string;
-  text_raw: string; // before hotword correction (agent >= 0.2.3)
-  hotwords: HotwordReplacement[]; // replacements made in `text`, in order (agent >= 0.2.3)
+  // the recognizer's output, recognition hotwords included, before hotword-list replacements and
+  // text rules (agent >= 0.2.3)
+  text_raw: string;
+  // hotword-list replacements, in order; text rules applied after them may still change the text
+  // (agent >= 0.2.3)
+  hotwords: HotwordReplacement[];
+  // recognition hotwords actually written into the text, as listed (agent >= 0.3.3)
+  recognition_hotwords: string[];
   language: string; // e.g. "zh"
   emotion: string; // e.g. "NEUTRAL"
   event: string; // e.g. "Speech"
@@ -162,6 +169,34 @@ export interface HotwordsReloadError {
   error: string;
   code: "no_path" | "file_unreadable" | "not_utf8";
   hotwords?: HotwordsStatus; // absent when path or role was not UTF-8
+}
+
+// GET /v1/recognition-hotwords, and the 200 answer of POST /v1/recognition-hotwords/reload[?path=FILE]
+// (agent >= 0.3.3; older agents answer 404). A missing file is an empty list.
+export interface RecognitionHotwordsStatus {
+  path: string; // the loaded list; "" if none
+  entries: number;
+}
+
+// 400 answer of POST /v1/recognition-hotwords/reload: the previous list stays loaded.
+export interface RecognitionHotwordsReloadError {
+  error: string;
+  code: "no_path" | "file_unreadable" | "not_utf8";
+  recognition_hotwords?: RecognitionHotwordsStatus; // absent when path was not UTF-8
+}
+
+// GET /v1/text-rules, and the 200 answer of POST /v1/text-rules/reload[?path=FILE]
+// (agent >= 0.3.3; older agents answer 404). A missing file is an empty list.
+export interface TextRulesStatus {
+  path: string; // the loaded rules; "" if none
+  entries: number;
+}
+
+// 400 answer of POST /v1/text-rules/reload: the previous rules stay loaded.
+export interface TextRulesReloadError {
+  error: string;
+  code: "no_path" | "file_unreadable" | "not_utf8";
+  text_rules?: TextRulesStatus; // absent when path was not UTF-8
 }
 
 // `playback` event (agents with playback): one per state of each clip queued with POST /v1/play.

@@ -50,6 +50,21 @@ FetchContent_Declare(ggml
     DOWNLOAD_EXTRACT_TIMESTAMP TRUE)
 FetchContent_MakeAvailable(ggml)
 
+# PCRE2 for the text rules (src/asr/text_rules.h): 8-bit library with Unicode, linked statically.
+# Point FETCHCONTENT_SOURCE_DIR_PCRE2 at an unpacked release to build offline.
+set(PCRE2_BUILD_PCRE2GREP OFF CACHE BOOL "" FORCE)
+set(PCRE2_BUILD_TESTS OFF CACHE BOOL "" FORCE)
+set(PCRE2_SUPPORT_LIBBZ2 OFF CACHE BOOL "" FORCE)
+set(PCRE2_SUPPORT_LIBZ OFF CACHE BOOL "" FORCE)
+set(PCRE2_SUPPORT_LIBREADLINE OFF CACHE BOOL "" FORCE)
+set(PCRE2_SHOW_REPORT OFF CACHE BOOL "" FORCE)
+FetchContent_Declare(pcre2
+    URL      https://github.com/PCRE2Project/pcre2/releases/download/pcre2-10.45/pcre2-10.45.tar.gz
+    URL_HASH SHA256=0e138387df7835d7403b8351e2226c1377da804e0737db0e071b48f07c9d12ee
+    DOWNLOAD_EXTRACT_TIMESTAMP TRUE
+    EXCLUDE_FROM_ALL)
+FetchContent_MakeAvailable(pcre2)
+
 # WebRTC AudioProcessing (noise suppression / AGC2 / high-pass; AEC later):
 # the freedesktop standalone release, built with meson (pip install meson) from
 # the same developer shell. It needs C++20 under MSVC.
@@ -150,7 +165,7 @@ target_link_libraries(mpipeline PUBLIC mvad masr mdsp)
 
 add_library(magent STATIC src/agent/agent.cpp src/agent/audio_source.cpp src/agent/player.cpp)
 target_include_directories(magent PUBLIC src PRIVATE third_party)
-target_link_libraries(magent PUBLIC mpipeline mspk)
+target_link_libraries(magent PUBLIC mpipeline mspk PRIVATE pcre2-8-static)
 
 add_executable(mintbot-voice-agent app/voice_agent.cpp)
 target_include_directories(mintbot-voice-agent PRIVATE third_party)
@@ -171,7 +186,7 @@ add_executable(asr-cli tools/asr_cli.cpp)
 target_link_libraries(asr-cli PRIVATE masr)
 
 add_executable(pipeline-cli tools/pipeline_cli.cpp)
-target_link_libraries(pipeline-cli PRIVATE mpipeline)
+target_link_libraries(pipeline-cli PRIVATE mpipeline pcre2-8-static)
 
 # R2-0 echo-cancellation experiments
 add_executable(aec-offline tools/aec_offline.cpp)

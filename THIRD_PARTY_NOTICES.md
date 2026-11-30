@@ -33,6 +33,28 @@ longest non-overlapping match rule of https://github.com/HaujetZhao/asr-hotword
 
 Copyright (c) 2026 HaujetZhao. MIT License.
 
+## CapsWriter-Offline — MIT License
+
+`src/asr/radar.h` and the hotword merge in `src/asr/sensevoice.cpp` are ported
+from https://github.com/HaujetZhao/CapsWriter-Offline (commit `84912d5`):
+`core/server/engines/sensevoice_onnx/inference/radar.py`, `decoder.py` and
+`integrator.py`, and the hotword list reading of
+`core/server/worker/model_loader.py`. `src/asr/text_rules.h` is ported from
+`core/client/hotword/hot_rule.py`.
+
+Copyright (c) 2026 Haujet Zhao. MIT License.
+
+## PCRE2 — BSD 3-Clause with the PCRE2 exception
+
+Fetched at build time from https://github.com/PCRE2Project/pcre2 (release
+10.45, `pcre2-10.45.tar.gz`, SHA-256
+`0e138387df7835d7403b8351e2226c1377da804e0737db0e071b48f07c9d12ee`) and
+statically linked into the executables. Its license is `LICENCE.md` in the
+tarball (copied to `build/_deps/pcre2-src/LICENCE.md`).
+
+Copyright (c) 1997-2007 University of Cambridge, Copyright (c) 2007-2024
+Philip Hazel, and the other authors listed in `LICENCE.md`.
+
 ## ggml — MIT License
 
 Fetched at build time from https://github.com/ggml-org/llama.cpp (commit

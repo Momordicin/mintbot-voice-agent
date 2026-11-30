@@ -30,9 +30,13 @@ export type {
   PlaybackEvent,
   PlaybackStatus,
   ReadyLine,
+  RecognitionHotwordsReloadError,
+  RecognitionHotwordsStatus,
   SpeakerFields,
   SpeakerStatus,
   SpeechOtherEvent,
+  TextRulesReloadError,
+  TextRulesStatus,
   TimingFields,
 } from "./protocol.ts";
 export { startAgentProcess } from "./agent.ts";

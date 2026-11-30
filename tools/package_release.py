@@ -144,6 +144,7 @@ def main():
         ("LICENSE.txt", os.path.join(ROOT, "LICENSE")),
         ("THIRD_PARTY_NOTICES.md", os.path.join(ROOT, "THIRD_PARTY_NOTICES.md")),
         ("licenses/ggml-LICENSE.txt", os.path.join(build, "_deps", "ggml-src", "LICENSE")),
+        ("licenses/pcre2-LICENCE.txt", os.path.join(build, "_deps", "pcre2-src", "LICENCE.md")),
         ("licenses/webrtc-audio-processing-COPYING.txt", os.path.join(build, "webrtc-apm-src", "COPYING")),
         ("licenses/webrtc-LICENSE.txt", os.path.join(build, "webrtc-apm-src", "webrtc", "LICENSE")),
         ("licenses/webrtc-PATENTS.txt", os.path.join(build, "webrtc-apm-src", "webrtc", "PATENTS")),

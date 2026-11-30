@@ -4,11 +4,14 @@
 #include "agent/json.h"
 #include "agent/player.h"
 #include "asr/hotwords.h"
+#include "asr/radar.h"
+#include "asr/text_rules.h"
 #include "common/wav_io.h"
 #include "dsp/apm.h"
 
 #include <algorithm>
 #include <atomic>
+#include <cerrno>
 #include <chrono>
 #include <condition_variable>
 #include <deque>
@@ -29,14 +32,31 @@ int64_t steady_ms() {
     return std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now().time_since_epoch()).count();
 }
 
+// A list file for the reload endpoints: a missing file reads as empty.
+enum class ListFile { ok, unreadable, not_utf8 };
+ListFile read_list(const std::string& path, std::string& text) {
+    text.clear();
+    errno = 0;
+    FILE* f = fopen_utf8(path, "rb");
+    if (!f) return errno == ENOENT ? ListFile::ok : ListFile::unreadable;
+    char buf[4096];
+    for (size_t n; (n = fread(buf, 1, sizeof buf, f)) > 0;) text.append(buf, n);
+    fclose(f);
+    return asr::valid_utf8(text) ? ListFile::ok : ListFile::not_utf8;
+}
+
 }  // namespace
 
 struct Agent::Impl {
     EventHub& hub;
     AgentOptions opts;
-    std::mutex hw_m;  // the list may be replaced from the HTTP thread
+    std::mutex hw_m;  // the lists may be replaced from the HTTP thread
     std::shared_ptr<const asr::Hotwords> hotwords = std::make_shared<asr::Hotwords>();
     std::string hotwords_path, wake_name;
+    std::shared_ptr<const asr::HotwordRadar> radar = std::make_shared<asr::HotwordRadar>();  // also given to asr
+    std::string radar_path;
+    std::shared_ptr<const asr::TextRules> rules = std::make_shared<asr::TextRules>();
+    std::string rules_path;
     dsp::AudioPreprocessor apm;  // front thread only
     std::vector<float> apm_out;  // front thread only
     WavWriter recorder;          // front thread only
@@ -551,24 +571,31 @@ struct Agent::Impl {
             // a cough or a laugh alone often comes out as a lone "." : only the event and emotion remain
             if (asr::hotwords_detail::trim_separators(tr.text, true, true).empty()) tr.text.clear();
             std::shared_ptr<const asr::Hotwords> hw;
+            std::shared_ptr<const asr::TextRules> tx;
             std::string wake;
             {
                 std::lock_guard<std::mutex> lk(hw_m);
                 hw = hotwords;
+                tx = rules;
                 wake = wake_name;
             }
             const asr::HotwordResult fixed = hw->apply(tr.text);
-            const asr::Address addr = asr::find_address(fixed.text, wake);
+            const std::string text = tx->apply(fixed.text);
+            const asr::Address addr = asr::find_address(text, wake);
             std::string matches = "[";
             for (size_t i = 0; i < fixed.matches.size(); i++)
                 matches += (i ? "," : "") + JsonObject().str("from", fixed.matches[i].from).str("to", fixed.matches[i].to).dump();
+            std::string radar_hits = "[";
+            for (size_t i = 0; i < tr.radar_hits.size(); i++)
+                radar_hits += (i ? "," : "") + json_escape(tr.radar_hits[i]);
             JsonObject o;
             o.num("start_ms", p.utt.start_ms)
                 .num("end_ms", p.utt.end_ms)
                 .num("end_unix_ms", p.end_unix_ms)
-                .str("text", fixed.text)
+                .str("text", text)
                 .str("text_raw", tr.text)
-                .raw("hotwords", matches + "]");
+                .raw("hotwords", matches + "]")
+                .raw("recognition_hotwords", radar_hits + "]");
             if (addr.addressed) o.str("name", wake).str("command", addr.rest);
             o.str("language", tr.language)
                 .str("emotion", tr.emotion)
@@ -612,6 +639,20 @@ bool Agent::load(const std::string& vad_gguf, const std::string& asr_gguf, const
         std::string reply;
         if (!reload_hotwords(opts.hotwords_path, "", &reply)) {
             if (error) *error = "cannot load the hotword list: " + reply;
+            return false;
+        }
+    }
+    if (!opts.recognition_hotwords_path.empty()) {
+        std::string reply;
+        if (!reload_recognition_hotwords(opts.recognition_hotwords_path, &reply)) {
+            if (error) *error = "cannot load the recognition hotword list: " + reply;
+            return false;
+        }
+    }
+    if (!opts.text_rules_path.empty()) {
+        std::string reply;
+        if (!reload_text_rules(opts.text_rules_path, &reply)) {
+            if (error) *error = "cannot load the text rules: " + reply;
             return false;
         }
     }
@@ -772,6 +813,73 @@ std::string Agent::hotwords_json() {
         .raw("roles", roles + "]")
         .str("wake_name", p_->wake_name)
         .dump();
+}
+
+bool Agent::reload_recognition_hotwords(const std::string& path_in, std::string* reply) {
+    Impl& m = *p_;
+    std::string path = path_in;
+    if (path.empty()) {
+        std::lock_guard<std::mutex> lk(m.hw_m);
+        path = m.radar_path;
+    }
+    auto fail = [&](const char* code, const std::string& message) {
+        if (reply)
+            *reply = JsonObject().str("error", message).str("code", code).raw("recognition_hotwords", recognition_hotwords_json()).dump();
+        return false;
+    };
+    if (path.empty()) return fail("no_path", "no recognition hotword list path given");
+    std::string text;
+    const ListFile r = read_list(path, text);
+    if (r == ListFile::unreadable) return fail("file_unreadable", "cannot read " + path);
+    if (r == ListFile::not_utf8) return fail("not_utf8", path + " is not UTF-8");
+    auto rd = std::make_shared<asr::HotwordRadar>();
+    rd->set_vocab(m.asr.vocab());
+    rd->parse(text);
+    {
+        std::lock_guard<std::mutex> lk(m.hw_m);
+        m.asr.set_radar(rd);
+        m.radar = std::move(rd);
+        m.radar_path = path;
+    }
+    if (reply) *reply = recognition_hotwords_json();
+    return true;
+}
+
+std::string Agent::recognition_hotwords_json() {
+    std::lock_guard<std::mutex> lk(p_->hw_m);
+    return JsonObject().str("path", p_->radar_path).num("entries", (int64_t)p_->radar->size()).dump();
+}
+
+bool Agent::reload_text_rules(const std::string& path_in, std::string* reply) {
+    Impl& m = *p_;
+    std::string path = path_in;
+    if (path.empty()) {
+        std::lock_guard<std::mutex> lk(m.hw_m);
+        path = m.rules_path;
+    }
+    auto fail = [&](const char* code, const std::string& message) {
+        if (reply) *reply = JsonObject().str("error", message).str("code", code).raw("text_rules", text_rules_json()).dump();
+        return false;
+    };
+    if (path.empty()) return fail("no_path", "no text rules path given");
+    std::string text;
+    const ListFile r = read_list(path, text);
+    if (r == ListFile::unreadable) return fail("file_unreadable", "cannot read " + path);
+    if (r == ListFile::not_utf8) return fail("not_utf8", path + " is not UTF-8");
+    auto tx = std::make_shared<asr::TextRules>();
+    tx->parse(text);
+    {
+        std::lock_guard<std::mutex> lk(m.hw_m);
+        m.rules = std::move(tx);
+        m.rules_path = path;
+    }
+    if (reply) *reply = text_rules_json();
+    return true;
+}
+
+std::string Agent::text_rules_json() {
+    std::lock_guard<std::mutex> lk(p_->hw_m);
+    return JsonObject().str("path", p_->rules_path).num("entries", (int64_t)p_->rules->size()).dump();
 }
 
 uint64_t Agent::play(int rate, std::vector<int16_t> pcm) { return p_->player.enqueue(rate, std::move(pcm)); }

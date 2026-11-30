@@ -14,6 +14,8 @@
 #include <cstdlib>
 #include <cstring>
 #include <map>
+#include <mutex>
+#include <utility>
 #include <vector>
 
 namespace mintbot::asr {
@@ -147,6 +149,8 @@ struct SenseVoice::Impl {
     int nq = 0;
     ggml_backend_t backend = nullptr;
     ggml_gallocr_t galloc = nullptr;
+    std::mutex radar_m;
+    std::shared_ptr<const HotwordRadar> radar;
 
     ~Impl() {
         if (galloc) ggml_gallocr_free(galloc);
@@ -204,8 +208,36 @@ struct SenseVoice::Impl {
         return ggml_add(c, r, h);
     }
 
-    // Encoder + CTC head on [T, 560] features -> greedy-CTC token ids.
-    bool encode(const std::vector<float>& fb, int T, std::vector<int>& ids) {
+    // The kTopK best ids of a frame's scores, best first (equal scores: lower id first), with their
+    // probabilities exp(score - log-sum-exp) (CapsWriter decoder.py decode_all).
+    void top_k(const float* col, int am, int* ids_out, float* probs_out) const {
+        constexpr int K = HotwordRadar::kTopK;
+        const double mx = col[am];
+        double sum = 0;
+        for (int i = 0; i < vocab_size; i++) sum += exp((double)col[i] - mx);
+        const double lse = mx + log(sum);
+        float best[K];
+        int c = 0;
+        for (int i = 0; i < vocab_size; i++) {
+            const float v = col[i];
+            if (c == K && !(v > best[K - 1])) continue;
+            int j = c < K ? c : K - 1;
+            while (j > 0 && best[j - 1] < v) {
+                best[j] = best[j - 1];
+                ids_out[j] = ids_out[j - 1];
+                j--;
+            }
+            best[j] = v;
+            ids_out[j] = i;
+            if (c < K) c++;
+        }
+        for (int k = 0; k < K; k++) probs_out[k] = (float)exp((double)best[k] - lse);
+    }
+
+    // Encoder + CTC head on [T, 560] features -> greedy-CTC tokens (id, first frame counted from the
+    // end of the query) and, with a non-empty radar, the recognition hotwords found.
+    bool encode(const std::vector<float>& fb, int T, const HotwordRadar* rd, std::vector<std::pair<int, int>>& toks,
+                std::vector<RadarHit>& hits) {
         const int N = nq + T;
         std::vector<float> inp((size_t)N * kFeatDim);
         memcpy(inp.data(), query.data(), query.size() * sizeof(float));
@@ -234,25 +266,59 @@ struct SenseVoice::Impl {
         if (ok) {
             std::vector<float> lg((size_t)vocab_size * N);
             ggml_backend_tensor_get(logits, lg.data(), 0, ggml_nbytes(logits));
+            const bool scan = rd && !rd->empty();
+            constexpr int K = HotwordRadar::kTopK;
+            std::vector<int> top_ids;
+            std::vector<float> top_probs;
+            if (scan) {
+                top_ids.resize((size_t)T * K);
+                top_probs.resize((size_t)T * K);
+            }
             int prev = -1;
             for (int n = 0; n < N; n++) {
                 float* col = &lg[(size_t)n * vocab_size];
                 if (opts.ban_emo_unk && emo_unk >= 0) col[emo_unk] = -INFINITY;  // FunASR's ban_emo_unk
                 int am = (int)(std::max_element(col, col + vocab_size) - col);
-                if (am != prev && am != blank) ids.push_back(am);
+                if (am != prev && am != blank && am < (int)vocab.size()) toks.push_back({am, n - nq});
                 prev = am;
+                if (scan && n >= nq) top_k(col, am, &top_ids[(size_t)(n - nq) * K], &top_probs[(size_t)(n - nq) * K]);
             }
+            if (scan) hits = rd->scan(top_ids, top_probs, T, blank);
         }
         ggml_free(c);
         return ok;
     }
 
-    Transcript detok(const std::vector<int>& ids) {
+    // CapsWriter integrator.py integrate: hotwords overlapping an earlier one are dropped; the greedy
+    // tokens starting inside a hotword's frames give way to the hotword, written once in place of the first.
+    std::vector<std::string> integrate(const std::vector<std::pair<int, int>>& toks, std::vector<RadarHit> hits,
+                                       std::vector<std::string>& used) const {
+        std::stable_sort(hits.begin(), hits.end(), [](const RadarHit& a, const RadarHit& b) { return a.start_frame < b.start_frame; });
+        std::vector<const RadarHit*> active;
+        for (const RadarHit& h : hits)
+            if (active.empty() || h.start_frame >= active.back()->end_frame) active.push_back(&h);
+        std::vector<std::string> pieces;
+        std::vector<bool> emitted(active.size(), false);
+        size_t hi = 0;
+        for (const auto& [id, start] : toks) {
+            while (hi < active.size() && active[hi]->end_frame < start) hi++;
+            if (hi < active.size() && active[hi]->start_frame <= start && start <= active[hi]->end_frame) {
+                if (!emitted[hi]) {
+                    pieces.push_back((active[hi]->leading_space ? "\xe2\x96\x81" : "") + active[hi]->text);
+                    used.push_back(active[hi]->text);
+                    emitted[hi] = true;
+                }
+                continue;
+            }
+            pieces.push_back(vocab[id]);
+        }
+        return pieces;
+    }
+
+    Transcript detok(const std::vector<std::string>& pieces) {
         Transcript tr;
         std::string text, raw;
-        for (int id : ids) {
-            if (id < 0 || id >= (int)vocab.size()) continue;
-            const std::string& piece = vocab[id];
+        for (const std::string& piece : pieces) {
             raw += piece;
             if (piece.size() >= 4 && piece.compare(0, 2, "<|") == 0) {
                 std::string tag = piece.substr(2, piece.size() - 4);
@@ -306,6 +372,12 @@ bool SenseVoice::load(const std::string& path, const SenseVoiceOptions& opts) {
     if (m.vocab.empty()) { fprintf(stderr, "sensevoice: %s has no sv.vocab\n", path.c_str()); return false; }
     for (size_t i = 0; i < m.vocab.size(); i++)
         if (m.vocab[i] == "<|EMO_UNKNOWN|>") m.emo_unk = (int)i;
+    if (!opts.recognition_hotwords.empty()) {
+        auto rd = std::make_shared<HotwordRadar>();
+        rd->set_vocab(m.vocab);
+        rd->parse(opts.recognition_hotwords);
+        set_radar(std::move(rd));
+    }
 
     // [language, event, emotion, text-norm] query rows, as SenseVoiceSmall.inference builds them.
     const int qtok[4] = {lid, 1, 2, opts.itn ? 14 : 15};
@@ -323,13 +395,29 @@ void SenseVoice::set_abort_callback(ggml_abort_callback cb, void* data) {
     if (p_->backend) mintbot::cpu_backend_set_abort(p_->backend, cb, data);
 }
 
+const std::vector<std::string>& SenseVoice::vocab() const { return p_->vocab; }
+
+void SenseVoice::set_radar(std::shared_ptr<const HotwordRadar> radar) {
+    std::lock_guard<std::mutex> lk(p_->radar_m);
+    p_->radar = std::move(radar);
+}
+
 Transcript SenseVoice::transcribe(const float* pcm, size_t n) {
     if (n < (size_t)kWinLen) return {};
+    std::shared_ptr<const HotwordRadar> rd;
+    {
+        std::lock_guard<std::mutex> lk(p_->radar_m);
+        rd = p_->radar;
+    }
     int T = 0;
     std::vector<float> fb = compute_fbank(pcm, n, T);
-    std::vector<int> ids;
-    if (T < 1 || !p_->encode(fb, T, ids)) return {};
-    return p_->detok(ids);
+    std::vector<std::pair<int, int>> toks;
+    std::vector<RadarHit> hits;
+    if (T < 1 || !p_->encode(fb, T, rd.get(), toks, hits)) return {};
+    std::vector<std::string> used;
+    Transcript tr = p_->detok(p_->integrate(toks, std::move(hits), used));
+    tr.radar_hits = std::move(used);
+    return tr;
 }
 
 }  // namespace mintbot::asr

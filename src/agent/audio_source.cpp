@@ -141,6 +141,46 @@ DeviceIdentity lookup_endpoint(const std::wstring& endpoint_id) {
     if (SUCCEEDED(co)) CoUninitialize();
     return d;
 }
+
+// Hands each change of the default console capture endpoint to `fn` and returns:
+// Windows runs these callbacks on its own thread, which must not be held up.
+class DefaultDeviceClient : public IMMNotificationClient {
+public:
+    explicit DefaultDeviceClient(DefaultCaptureWatch::ChangedFn fn) : fn_(std::move(fn)) {}
+
+    ULONG STDMETHODCALLTYPE AddRef() override { return ++refs_; }
+    ULONG STDMETHODCALLTYPE Release() override {
+        const ULONG n = --refs_;
+        if (n == 0) delete this;
+        return n;
+    }
+    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID iid, void** out) override {
+        if (!out) return E_POINTER;
+        if (iid == __uuidof(IUnknown) || iid == __uuidof(IMMNotificationClient)) {
+            *out = static_cast<IMMNotificationClient*>(this);
+            AddRef();
+            return S_OK;
+        }
+        *out = nullptr;
+        return E_NOINTERFACE;
+    }
+
+    // The ID is only valid during the call, so it is copied; null or empty: no default device.
+    HRESULT STDMETHODCALLTYPE OnDefaultDeviceChanged(EDataFlow flow, ERole role, LPCWSTR id) override {
+        if (flow == eCapture && role == eConsole) fn_(utf8(id));
+        return S_OK;
+    }
+    HRESULT STDMETHODCALLTYPE OnDeviceStateChanged(LPCWSTR, DWORD) override { return S_OK; }
+    HRESULT STDMETHODCALLTYPE OnDeviceAdded(LPCWSTR) override { return S_OK; }
+    HRESULT STDMETHODCALLTYPE OnDeviceRemoved(LPCWSTR) override { return S_OK; }
+    HRESULT STDMETHODCALLTYPE OnPropertyValueChanged(LPCWSTR, const PROPERTYKEY) override { return S_OK; }
+
+private:
+    ~DefaultDeviceClient() = default;  // through Release() only
+
+    std::atomic<ULONG> refs_{1};
+    DefaultCaptureWatch::ChangedFn fn_;
+};
 #endif
 
 class CaptureSource : public AudioSource {
@@ -163,6 +203,7 @@ public:
         cfg.notificationCallback = &CaptureSource::on_notification;
         cfg.pUserData = this;
         cfg.wasapi.rawCapture = raw_capture_ ? MA_TRUE : MA_FALSE;  // patched miniaudio, see third_party/miniaudio/PATCHES.md
+        cfg.wasapi.noAutoStreamRouting = MA_TRUE;  // the agent follows the default device itself (DefaultCaptureWatch)
         if (index_ >= 0) {
             ma_device_info* infos = nullptr;
             ma_uint32 n = 0;
@@ -182,6 +223,10 @@ public:
         have_dev_ = true;
         refresh_identity();
         if (ma_result r = ma_device_start(&dev_); r != MA_SUCCESS) return fail(error, "ma_device_start", r);
+        if (raw_capture_) {
+            DeviceIdentity d = identity();
+            fprintf(stderr, "[voice-agent] capture: %s, raw processing mode %s\n", d.name.c_str(), d.raw_capture ? "on" : "off");
+        }
         return true;
     }
 
@@ -232,8 +277,6 @@ private:
             d.name = nm;
         }
         if (d.display_name.empty()) d.display_name = d.name;
-        if (raw_capture_)
-            fprintf(stderr, "[voice-agent] capture: %s, raw processing mode %s\n", d.name.c_str(), d.raw_capture ? "on" : "off");
         std::lock_guard<std::mutex> lk(id_m_);
         identity_ = d;
     }
@@ -320,6 +363,55 @@ std::unique_ptr<AudioSource> make_capture_source(int device_index, bool raw_capt
 }
 std::unique_ptr<AudioSource> make_wav_source(const std::string& path, double speed) {
     return std::make_unique<WavSource>(path, speed);
+}
+
+struct DefaultCaptureWatch::Impl {
+#ifdef _WIN32
+    bool com = false;
+    IMMDeviceEnumerator* en = nullptr;
+    DefaultDeviceClient* client = nullptr;
+    bool registered = false;
+#endif
+};
+
+DefaultCaptureWatch::DefaultCaptureWatch() : p_(std::make_unique<Impl>()) {}
+DefaultCaptureWatch::~DefaultCaptureWatch() { stop(); }
+
+bool DefaultCaptureWatch::start(ChangedFn on_changed, std::string* error) {
+#ifdef _WIN32
+    auto fail = [&](const char* step, HRESULT hr) {
+        char code[16];
+        snprintf(code, sizeof code, "0x%08lX", (unsigned long)hr);
+        if (error) *error = std::string(step) + " failed (" + code + ")";
+        stop();
+        return false;
+    };
+    HRESULT hr = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+    if (FAILED(hr)) return fail("CoInitializeEx", hr);
+    p_->com = true;
+    hr = CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL, __uuidof(IMMDeviceEnumerator), (void**)&p_->en);
+    if (FAILED(hr)) return fail("CoCreateInstance", hr);
+    p_->client = new DefaultDeviceClient(std::move(on_changed));
+    hr = p_->en->RegisterEndpointNotificationCallback(p_->client);
+    if (FAILED(hr)) return fail("RegisterEndpointNotificationCallback", hr);
+    p_->registered = true;
+#else
+    (void)on_changed;
+    (void)error;
+#endif
+    return true;
+}
+
+void DefaultCaptureWatch::stop() {
+#ifdef _WIN32
+    if (p_->registered) {
+        p_->en->UnregisterEndpointNotificationCallback(p_->client);
+        p_->registered = false;
+    }
+    if (p_->client) { p_->client->Release(); p_->client = nullptr; }
+    if (p_->en) { p_->en->Release(); p_->en = nullptr; }
+    if (p_->com) { CoUninitialize(); p_->com = false; }
+#endif
 }
 
 }  // namespace mintbot::agent

@@ -14,6 +14,7 @@
 #include <cerrno>
 #include <chrono>
 #include <condition_variable>
+#include <cstdio>
 #include <deque>
 #include <map>
 #include <mutex>
@@ -85,6 +86,8 @@ struct Agent::Impl {
     std::atomic<int64_t> last_audio_ms{0};
     int64_t next_restart_ms = 0;  // front thread only
     std::atomic<int> restarts{0};
+    bool default_lost = false;  // under src_m: the default microphone went away since the source opened
+    std::string deferred_id;    // under src_m: default microphone that changed while waiting to retry
 
     // capture -> front
     std::mutex q_m;
@@ -92,6 +95,8 @@ struct Agent::Impl {
     std::vector<float> q;
     bool flush_req = false;
     bool ended_req = false;
+    bool default_req = false;  // the default microphone changed to default_id (empty: none)
+    std::string default_id;
     std::atomic<int64_t> dropped_samples{0};
 
     // front -> ASR
@@ -257,6 +262,7 @@ struct Agent::Impl {
         set_device(s->identity());
         src = std::move(s);
         last_audio_ms = steady_ms();
+        default_lost = false;
         return true;
     }
 
@@ -316,31 +322,99 @@ struct Agent::Impl {
         if (!need_restart || now < next_restart_ms) return;
         std::lock_guard<std::mutex> lk(src_m);
         if (!listening) return;
+        if (deferred_id.empty()) {
+            restart_locked();
+            return;
+        }
+        std::string id;
+        id.swap(deferred_id);
+        reopen_for_default_locked(id);
+    }
+
+    // Replaces the source (under src_m); a failure is retried after the back-off, counted from the failure.
+    bool restart_locked() {
         stop_source_locked();
         std::string err;
         if (start_source_locked(&err)) {
             need_restart = false;
+            deferred_id.clear();
             ++restarts;
             set_capture("running");
-        } else {
-            next_restart_ms = now + opts.restart_backoff_ms;
-            const std::string code = capture_error_code(err), msg = "capture restart failed: " + err;
-            if (set_capture("retrying", code, msg))  // report each distinct failure once, not every retry
-                hub.publish("error", JsonObject().str("message", msg).str("code", code).dump());
+            return true;
         }
+        need_restart = true;
+        next_restart_ms = steady_ms() + opts.restart_backoff_ms;
+        fprintf(stderr, "[voice-agent] capture: opening failed (%s), retrying in %d s\n", err.c_str(),
+                opts.restart_backoff_ms / 1000);
+        const std::string code = capture_error_code(err), msg = "capture restart failed: " + err;
+        if (set_capture("retrying", code, msg))  // report each distinct failure once, not every retry
+            hub.publish("error", JsonObject().str("message", msg).str("code", code).dump());
+        return false;
+    }
+
+    // DefaultCaptureWatch thread: hand the change to the front thread and return.
+    void on_default_changed(const std::string& id) {
+        {
+            std::lock_guard<std::mutex> lk(q_m);
+            default_id = id;
+            default_req = true;
+        }
+        q_cv.notify_one();
+    }
+
+    // Front thread: reopen the system-default capture once for a real change; drop repeats.
+    void follow_default(const std::string& id) {
+        std::lock_guard<std::mutex> lk(src_m);
+        if (!listening || opts.source.rfind("wav:", 0) == 0 || device >= 0) return;
+        if (id.empty()) {
+            if (!default_lost) fprintf(stderr, "[voice-agent] capture: no default microphone\n");
+            default_lost = true;
+            deferred_id.clear();
+            return;
+        }
+        if (need_restart && steady_ms() < next_restart_ms) {  // reopened by supervise when the back-off ends
+            deferred_id = id;
+            return;
+        }
+        reopen_for_default_locked(id);
+    }
+
+    // Under src_m: reopens once when the default microphone is another one, or the same one is back.
+    void reopen_for_default_locked(const std::string& id) {
+        std::string current;
+        {
+            std::lock_guard<std::mutex> dl(dev_m);
+            current = src_dev.device_id;
+        }
+        const char* reason;
+        if (id != current) reason = "another microphone";
+        else if (default_lost || need_restart) reason = "the same microphone is back";
+        else return;
+        fprintf(stderr, "[voice-agent] capture: default microphone changed (%s)\n", reason);
+        if (restart_locked())
+            fprintf(stderr, "[voice-agent] capture: reopened on %s\n", src->identity().name.c_str());
     }
 
     void front_loop() {
+        DefaultCaptureWatch watch;
+        std::string watch_err;
+        if (!watch.start([this](const std::string& id) { on_default_changed(id); }, &watch_err))
+            fprintf(stderr, "[voice-agent] capture: cannot follow the default microphone (%s)\n", watch_err.c_str());
         while (running) {
             std::vector<float> chunk;
-            bool flush = false, ended = false;
+            bool flush = false, ended = false, changed = false;
+            std::string changed_id;
             {
                 std::unique_lock<std::mutex> lk(q_m);
-                q_cv.wait_for(lk, std::chrono::milliseconds(100), [&] { return !q.empty() || flush_req || !running; });
+                q_cv.wait_for(lk, std::chrono::milliseconds(100),
+                              [&] { return !q.empty() || flush_req || default_req || !running; });
                 chunk.swap(q);
                 flush = flush_req;
                 ended = ended_req;
                 flush_req = ended_req = false;
+                changed = default_req;
+                changed_id.swap(default_id);
+                default_req = false;
             }
             if (!chunk.empty()) {
                 recorder.write(chunk.data(), chunk.size());
@@ -361,8 +435,10 @@ struct Agent::Impl {
             }
             schedule_windows();
             schedule_early();
+            if (changed) follow_default(changed_id);
             supervise(ended);
         }
+        watch.stop();
     }
 
     // Queues every full window of the open segment that the buffer now covers.
@@ -669,7 +745,16 @@ bool Agent::start_listening(int device, std::string* error) {
     std::lock_guard<std::mutex> lk(m.src_m);
     if (m.listening) return true;
     m.device = device;
-    if (!m.start_source_locked(error)) return false;
+    {
+        std::lock_guard<std::mutex> ql(m.q_m);  // a change from before this start is not followed
+        m.default_req = false;
+        m.default_id.clear();
+    }
+    m.deferred_id.clear();
+    if (!m.start_source_locked(error)) {
+        fprintf(stderr, "[voice-agent] capture: opening failed (%s)\n", error ? error->c_str() : "");
+        return false;
+    }
     m.need_restart = false;
     m.listening = true;
     m.set_capture("running");
@@ -681,8 +766,16 @@ void Agent::stop_listening() {
     {
         std::lock_guard<std::mutex> lk(m.src_m);
         if (!m.listening) return;
+        if (m.need_restart) fprintf(stderr, "[voice-agent] capture: retry cancelled (listening stopped)\n");
         m.listening = false;
         m.stop_source_locked();
+        m.default_lost = false;
+        m.deferred_id.clear();
+        {
+            std::lock_guard<std::mutex> ql(m.q_m);
+            m.default_req = false;
+            m.default_id.clear();
+        }
         m.set_capture("stopped");
     }
     {
@@ -893,6 +986,7 @@ void Agent::shutdown() {
     m.player.shutdown();
     {
         std::lock_guard<std::mutex> lk(m.src_m);
+        if (m.listening && m.need_restart) fprintf(stderr, "[voice-agent] capture: retry cancelled (listening stopped)\n");
         m.listening = false;
         m.stop_source_locked();
     }

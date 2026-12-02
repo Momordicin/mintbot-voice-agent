@@ -50,10 +50,32 @@ public:
 };
 
 // device_index: index from list_capture_devices(), or -1 for the system default
-// (which follows default-device changes automatically on WASAPI).
+// (the default when it opens; DefaultCaptureWatch reports later changes).
 // raw_capture: on WASAPI, open in the raw processing mode when the endpoint supports it,
 // so the endpoint's audio enhancements do not reach the pipeline.
 std::unique_ptr<AudioSource> make_capture_source(int device_index, bool raw_capture);
 std::unique_ptr<AudioSource> make_wav_source(const std::string& path, double speed);
+
+// Reports each change of the system's default capture device (Windows: the console
+// role). start() and stop() must run on the same thread, which keeps COM (MTA)
+// initialised in between; elsewhere start() does nothing.
+class DefaultCaptureWatch {
+public:
+    // Runs on a Windows notification thread with the new endpoint ID (UTF-8; empty:
+    // no default microphone). It must return quickly and must not call stop().
+    using ChangedFn = std::function<void(const std::string& device_id)>;
+
+    DefaultCaptureWatch();
+    ~DefaultCaptureWatch();  // stop()
+    DefaultCaptureWatch(const DefaultCaptureWatch&) = delete;
+    DefaultCaptureWatch& operator=(const DefaultCaptureWatch&) = delete;
+
+    bool start(ChangedFn on_changed, std::string* error);  // registers for the notifications
+    void stop();  // unregisters, releases the enumerator, uninitialises COM
+
+private:
+    struct Impl;
+    std::unique_ptr<Impl> p_;
+};
 
 }  // namespace mintbot::agent

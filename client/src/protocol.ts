@@ -57,7 +57,7 @@ export interface FinalEvent extends SpeakerFields, TimingFields {
   // hotword-list replacements, in order; text rules applied after them may still change the text
   // (agent >= 0.2.3)
   hotwords: HotwordReplacement[];
-  // recognition hotwords actually written into the text, as listed (agent >= 0.3.3)
+  // recognition hotwords actually written into the text, as listed (agent >= 0.3.4)
   recognition_hotwords: string[];
   language: string; // e.g. "zh"
   emotion: string; // e.g. "NEUTRAL"
@@ -172,7 +172,7 @@ export interface HotwordsReloadError {
 }
 
 // GET /v1/recognition-hotwords, and the 200 answer of POST /v1/recognition-hotwords/reload[?path=FILE]
-// (agent >= 0.3.3; older agents answer 404). A missing file is an empty list.
+// (agent >= 0.3.4; older agents answer 404). A missing file is an empty list.
 export interface RecognitionHotwordsStatus {
   path: string; // the loaded list; "" if none
   entries: number;
@@ -186,7 +186,7 @@ export interface RecognitionHotwordsReloadError {
 }
 
 // GET /v1/text-rules, and the 200 answer of POST /v1/text-rules/reload[?path=FILE]
-// (agent >= 0.3.3; older agents answer 404). A missing file is an empty list.
+// (agent >= 0.3.4; older agents answer 404). A missing file is an empty list.
 export interface TextRulesStatus {
   path: string; // the loaded rules; "" if none
   entries: number;
